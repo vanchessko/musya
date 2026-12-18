@@ -6,6 +6,7 @@ import json
 import os
 import time
 import urllib.request
+import urllib.error
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -123,9 +124,19 @@ def post_snapshot(settings, data):
     if not url.startswith("https://") or not url.endswith("/folder-sync"):
         raise RuntimeError("Неверный HTTPS адрес синхронизации.")
     req = urllib.request.Request(url, data=json.dumps(data, ensure_ascii=False).encode("utf-8"),
-        headers={"Authorization": "Bearer " + settings["FOLDER_SYNC_SECRET"], "Content-Type": "application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=25) as response:
-        result = json.load(response)
+        headers={"Authorization": "Bearer " + settings["FOLDER_SYNC_SECRET"], "Content-Type": "application/json", "Accept": "application/json", "User-Agent": "SMM-Assist-FolderSync/0.3.1"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=25) as response:
+            result = json.load(response)
+    except urllib.error.HTTPError as exc:
+        raw = exc.read(2048)
+        try:
+            code = json.loads(raw).get("error")
+        except (ValueError, AttributeError):
+            code = "edge_response" if b"cloudflare" in raw.lower() else "non_json_response"
+        if code not in {"forbidden", "not_found", "invalid_snapshot", "invalid_member", "folder_changed_or_stale", "size", "invalid", "edge_response", "non_json_response"}:
+            code = "other_response"
+        raise RuntimeError(f"Sync API HTTP {exc.code}: {code}") from None
     if not result.get("ok"):
         raise RuntimeError("Сервер не подтвердил синхронизацию.")
     print("Синхронизация:", {k:result[k] for k in ("active","added","removed")})
