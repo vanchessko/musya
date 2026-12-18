@@ -20,16 +20,24 @@ def folder_title(folder):
     title = getattr(folder, "title", "")
     return getattr(title, "text", title)
 
-def private_peer_id(peer):
-    if isinstance(peer, types.InputPeerUser):
-        return peer.user_id
+def peer_id(peer):
+    if isinstance(peer, (types.InputPeerUser, types.InputPeerChat, types.InputPeerChannel)):
+        return utils.get_peer_id(peer)
     return None
 
-def personal(entity, owner_id):
-    return isinstance(entity, types.User) and not entity.bot and not entity.deleted and entity.id != owner_id
+
+def eligible(entity, owner_id):
+    if isinstance(entity, types.User):
+        return not entity.bot and not entity.deleted and entity.id != owner_id
+    if isinstance(entity, types.Chat):
+        return not entity.deactivated and not entity.left and not entity.migrated_to
+    return isinstance(entity, types.Channel) and entity.megagroup and not entity.left
+
 
 def name_for(entity):
-    return utils.get_display_name(entity).strip() or ("@" + entity.username if entity.username else "")
+    username = getattr(entity, "username", None)
+    return utils.get_display_name(entity).strip() or ("@" + username if username else "")
+
 
 def muted(dialog):
     until = getattr(getattr(dialog.dialog, "notify_settings", None), "mute_until", None)
@@ -45,24 +53,30 @@ async def snapshot(client):
     if len(matches) != 1:
         raise RuntimeError("Папка СММ не найдена или неоднозначна. Данные не изменены.")
     f = matches[0]
-    excluded = {private_peer_id(p) for p in getattr(f, "exclude_peers", [])}
-    explicit = {private_peer_id(p): p for p in [*getattr(f, "pinned_peers", []), *getattr(f, "include_peers", [])] if private_peer_id(p) is not None}
+    excluded = {peer_id(p) for p in getattr(f, "exclude_peers", [])}
+    explicit = {peer_id(p): p for p in [*getattr(f, "pinned_peers", []), *getattr(f, "include_peers", [])] if peer_id(p) is not None}
     entities = {}
-    for peer_id, peer in explicit.items():
-        if peer_id in excluded:
+    for key, peer in explicit.items():
+        if key in excluded:
             continue
         u = await client.get_entity(peer)
-        if personal(u, me.id):
-            entities[u.id] = u
-    if getattr(f, "contacts", False) or getattr(f, "non_contacts", False):
+        if eligible(u, me.id):
+            entities[utils.get_peer_id(u)] = u
+    if getattr(f, "contacts", False) or getattr(f, "non_contacts", False) or getattr(f, "groups", False):
         # getDialogs returns last-message objects as protocol metadata; only user and dialog attributes are used.
         async for d in client.iter_dialogs():
             u = d.entity
-            if not personal(u, me.id) or u.id in excluded or u.id in explicit:
+            if not eligible(u, me.id):
                 continue
-            if u.contact and not getattr(f, "contacts", False):
+            key = utils.get_peer_id(u)
+            if key in excluded or key in explicit:
                 continue
-            if not u.contact and not getattr(f, "non_contacts", False):
+            if isinstance(u, types.User):
+                if u.contact and not getattr(f, "contacts", False):
+                    continue
+                if not u.contact and not getattr(f, "non_contacts", False):
+                    continue
+            elif not getattr(f, "groups", False):
                 continue
             if getattr(f, "exclude_archived", False) and d.archived:
                 continue
@@ -70,13 +84,13 @@ async def snapshot(client):
                 continue
             if getattr(f, "exclude_muted", False) and muted(d):
                 continue
-            entities[u.id] = u
+            entities[utils.get_peer_id(u)] = u
     members = []
-    for user in sorted(entities.values(), key=lambda e: e.id):
+    for key, user in sorted(entities.items()):
         name = name_for(user)
         if not name:
             raise RuntimeError("Не удалось получить имя одного клиента. Синхронизация отменена.")
-        members.append({"id": str(user.id), "name": name})
+        members.append({"id": str(key), "name": name})
     return {"owner_id": str(me.id), "folder_id": f.id, "name": FOLDER,
             "synced_at": int(time.time()), "members": members}
 
@@ -100,7 +114,7 @@ async def login(settings):
         settings.update(TG_API_ID=str(api_id), TG_API_HASH=api_hash, TG_SESSION=client.session.save())
         # Local-only credentials; never print them.
         CONFIG.write_text(json.dumps(settings), encoding="utf-8")
-        print("Подключено. Личных чатов в папке:", len(data["members"]))
+        print("Подключено. Личных чатов и групп в папке:", len(data["members"]))
     finally:
         await client.disconnect()
 
@@ -125,7 +139,7 @@ async def run(settings, preview):
             raise RuntimeError("Сессия Telegram истекла, требуется авторизация владельца.")
         data=await snapshot(client)
         if preview:
-            print("Личных чатов:", len(data["members"]))
+            print("Личных чатов и групп:", len(data["members"]))
         else:
             post_snapshot(settings,data)
     finally:
